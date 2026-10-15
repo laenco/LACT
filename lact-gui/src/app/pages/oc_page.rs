@@ -3,6 +3,7 @@ mod clocks_frame;
 mod power_frame;
 mod power_profile_mode;
 mod power_states;
+mod power_throttle_dialog;
 mod vf_curve;
 
 use crate::app::components::gpu_stats_section::{
@@ -22,6 +23,7 @@ use lact_schema::config;
 use lact_schema::{ClocksTable, PowerStates};
 use power_frame::{PowerFrame, PowerFrameMsg, PowerFrameSerialized};
 use power_states::power_states_dialog::{PowerStatesDialog, PowerStatesDialogMsg};
+use power_throttle_dialog::{PowerThrottleDialog, PowerThrottleDialogMsg};
 use relm4::binding::BoolBinding;
 use relm4::{ComponentController, ComponentParts, ComponentSender, RelmWidgetExt};
 use std::collections::HashSet;
@@ -33,6 +35,7 @@ pub struct OcPage {
 
     power_frame: relm4::Controller<PowerFrame>,
     power_states_dialog: relm4::Controller<PowerStatesDialog>,
+    power_throttle_dialog: relm4::Controller<PowerThrottleDialog>,
     gpu_clocks_frame: relm4::Controller<ClocksFrame>,
     vram_clocks_frame: relm4::Controller<ClocksFrame>,
 
@@ -52,6 +55,8 @@ pub enum OcPageMsg {
         update: PageUpdate,
         initial: bool,
     },
+    /// The power limit throttling section of the device configuration.
+    PowerLimitThrottle(Option<config::PowerLimitThrottle>),
     ClocksTable {
         table: Option<ClocksTable>,
         vf_curve_is_configured: bool,
@@ -65,6 +70,7 @@ pub enum OcPageMsg {
     SetPerformanceLevel(PerformanceLevel),
     EnablePstateConfig,
     ShowPowerStates(ClockDomain),
+    ShowPowerThrottleSettings,
     ShowVfCurveEditor,
     VfCurveEditingToggled(bool),
 }
@@ -145,6 +151,7 @@ impl relm4::Component for OcPage {
         let power_states_dialog =
             PowerStatesDialog::launch_default().forward(sender.input_sender(), |msg| msg);
         let power_frame = PowerFrame::launch_default().forward(sender.input_sender(), |msg| msg);
+        let power_throttle_dialog = PowerThrottleDialog::detach_default();
 
         let vf_curve_editor = VfCurveEditor::detach(VfCurveEditorInit {
             global_settings_changed: settings_changed,
@@ -155,6 +162,7 @@ impl relm4::Component for OcPage {
             stats_section,
             power_frame,
             power_states_dialog,
+            power_throttle_dialog,
             gpu_clocks_frame,
             vram_clocks_frame,
             vf_curve_editor,
@@ -188,6 +196,29 @@ impl relm4::Component for OcPage {
                     self.vf_curve_editor
                         .emit(VfCurveEditorMsg::Stats(stats.clone()));
 
+                    // The daemon is allowed to change the power limit while the page is open.
+                    self.power_frame.emit(PowerFrameMsg::LiveStats {
+                        power: stats.power.clone(),
+                        throttle: stats.power_limit_throttle.clone(),
+                    });
+                    self.power_throttle_dialog
+                        .emit(PowerThrottleDialogMsg::Capabilities {
+                            min_cap: stats.power.cap_min.unwrap_or_default(),
+                            max_cap: stats.power.cap_max.unwrap_or_default(),
+                            // Sensors which are only shown in the statistics cannot be read
+                            // by the daemon when it adjusts the power limit.
+                            sensors: stats
+                                .temps
+                                .iter()
+                                .filter(|(_, temp)| !temp.display_only)
+                                .map(|(name, _)| name.clone())
+                                .collect(),
+                        });
+                    self.power_throttle_dialog
+                        .emit(PowerThrottleDialogMsg::Status(
+                            stats.power_limit_throttle.clone(),
+                        ));
+
                     if initial {
                         self.power_frame.emit(PowerFrameMsg::Stats(stats.clone()));
                     }
@@ -210,6 +241,16 @@ impl relm4::Component for OcPage {
                         .emit(ClocksFrameMsg::UmaCarveout(uma_carveout));
                 }
             },
+            OcPageMsg::PowerLimitThrottle(settings) => {
+                self.power_throttle_dialog
+                    .emit(PowerThrottleDialogMsg::Config(settings));
+            }
+            OcPageMsg::ShowPowerThrottleSettings => {
+                self.power_throttle_dialog
+                    .emit(PowerThrottleDialogMsg::Show {
+                        parent: root.clone().upcast(),
+                    });
+            }
             OcPageMsg::ClocksTable {
                 table,
                 vf_curve_is_configured,
@@ -324,5 +365,9 @@ impl OcPage {
             // Avoids applying the setting if it's the default but doesn't wipe it if it's unchanged in the UI
             uma_carveout: clocks.uma_carveout.or(stored_config.uma_carveout),
         }
+    }
+
+    pub fn apply_power_throttle_config(&self, gpu_config: &mut config::GpuConfig) {
+        self.power_throttle_dialog.model().apply_config(gpu_config);
     }
 }
